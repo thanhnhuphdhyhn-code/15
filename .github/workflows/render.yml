@@ -1,0 +1,95 @@
+# Renders the Minecraft thunder short (engines/minecraft, composition ThunderShort) in parallel chunks.
+# Upload ONLY project.zip to the repo root: every job unzips it first. Mojang textures/sounds are NOT in the zip:
+# each job downloads the official 1.21.11 client jar (textures); the merge job downloads the game's sounds.
+# Output: 1080x1920, 24fps, captions burned in, voice + Minecraft SFX mixed in, <= 30 MB. One artifact: thunder-short.
+name: Render thunder short
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames: { description: "output frames per parallel job (1150 total @24fps; min 58 = 20 jobs)", default: "100" }
+env:
+  MC_VERSION: "1.21.11"
+  COMP: ThunderShort
+  OUT_TOTAL: "1150"   # 24fps output frames = 47.9 s (voice 47.9 s, 1437 frames at the composition's 30 fps)
+  FPS: "24"
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { matrix: "${{ steps.m.outputs.matrix }}" }
+    steps:
+      - id: m
+        run: |
+          python3 - >>"$GITHUB_OUTPUT" <<PY
+          import json, math
+          c = int("${{ inputs.chunk_frames }}" or 100); t = int("${{ env.OUT_TOTAL }}")
+          c = max(c, math.ceil(t / 20))   # never more than 20 parallel jobs
+          print("matrix=" + json.dumps({"include": [{"idx": i, "start": s, "end": min(s + c, t)} for i, s in enumerate(range(0, t, c))]}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pil
+      - name: npm ci
+        working-directory: claude-shorts-skills-main/engines/minecraft
+        run: npm ci || npm install
+      - name: Official Mojang client jar -> textures
+        working-directory: claude-shorts-skills-main/engines/minecraft
+        run: |
+          M=$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c "import sys,json;print([v['url'] for v in json.load(sys.stdin)['versions'] if v['id']=='$MC_VERSION'][0])")
+          J=$(curl -fsSL "$M" | python3 -c "import sys,json;print(json.load(sys.stdin)['downloads']['client']['url'])")
+          curl -fsSL "$J" -o "$RUNNER_TEMP/client.jar"
+          python3 -I tools/mc_extract.py --jar "$RUNNER_TEMP/client.jar"
+      - name: Stage sets, plan, direction, voice
+        working-directory: claude-shorts-skills-main/engines/minecraft
+        run: python3 scripts/thunder/build_thunder.py
+      - name: Browser for Remotion
+        working-directory: claude-shorts-skills-main/engines/minecraft
+        run: npx remotion browser ensure
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }}
+        working-directory: claude-shorts-skills-main/engines/minecraft
+        env: { CONC: "1", REMOTION_GL: swangle, DELAY_TIMEOUT_MS: "600000" }
+        run: node scripts/ci/render_chunk.mjs ${{ matrix.start }} ${{ matrix.end }} chunk.mp4
+      - name: Check chunk frame count
+        working-directory: claude-shorts-skills-main/engines/minecraft
+        run: |
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of default=nw=1:nk=1 chunk.mp4)
+          python3 -c "import sys; n=int('$N'); e=${{ matrix.end }}-${{ matrix.start }}; print(n, e); sys.exit(0 if n==e else 1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "chunk-${{ matrix.idx }}"
+          path: claude-shorts-skills-main/engines/minecraft/chunk.mp4
+          retention-days: 3
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - uses: actions/download-artifact@v4
+        with:
+          path: claude-shorts-skills-main/engines/minecraft/chunks
+          pattern: "chunk-*"
+      - name: Concat, captions, voice + Minecraft SFX, frame check
+        working-directory: claude-shorts-skills-main/engines/minecraft
+        run: bash scripts/ci/merge.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thunder-short
+          path: claude-shorts-skills-main/engines/minecraft/thunder-short.mp4
